@@ -8,12 +8,91 @@ from PLsim.system.lantern import generate_unitary_matrix
 
 import hcipy as hc
 
+import warnings
+from tqdm import tqdm
+
 # Defining the mass-luminosity relation
 def M_L_relation(M_1, M_2) -> float:
     if M_1 < 2:
         return (M_1/M_2)**5
     else:
         return (M_1/M_2)**3
+
+def source_profile(ang_res, rad, xc=0.0, yc=0.0, profile_type='uniform', LD=0, supersample=10):
+    '''
+    Initializes brightness levels due to sources using row-wise supersampling.
+
+    Parameters
+    ----------
+    ang_res : float
+        Angular resolution of grid
+    rad : float
+        Radius of source
+    xc : float, optional
+        X-position of source
+    yc : float, optional
+        Y-position of source
+    profile_type : str, optional
+        Type of distribution for source ('uniform', 'Gauss', 'LD')
+    LD : float, optional
+        Limb-darkening coefficient (used if profile_type is 'LD')
+    supersample : int, optional
+        Number of subpixels per pixel dimension (e.g., 10 means 10x10 per pixel)
+
+    Returns
+    -------
+    a : 2D np.ndarray
+        Brightness values for each pixel in the grid
+    '''
+    # Define pixel center coordinates
+    half = int(np.ceil((5 if profile_type == 'Gauss' else 1) * rad / ang_res))
+    pix_width = 2 * half + 1
+    x = (np.arange(pix_width) - half) * ang_res
+    y = (np.arange(pix_width) - half) * ang_res
+    X, Y = np.meshgrid(x, y)
+
+    a = np.zeros_like(X, dtype=np.float64)
+
+    # Supersampling grid offsets
+    offset = np.linspace(-0.5, 0.5, supersample, endpoint=False) + 0.5 / supersample
+    dx, dy = np.meshgrid(offset, offset)
+    dx = dx.flatten()
+    dy = dy.flatten()
+    subpixel_count = len(dx)
+
+    for i in tqdm(range(X.shape[0])):
+        y_center = Y[i, 0]
+        x_centers = X[i, :]
+
+        # Shape: (num_pixels, num_subpixels)
+        sub_x = x_centers[:, None] + ang_res * dx[None, :]
+        sub_y = y_center + ang_res * dy[None, :]
+
+        r2 = (sub_x - xc)**2 + (sub_y - yc)**2
+        mask = r2 <= rad**2
+
+        if profile_type == 'uniform':
+            a[i, :] = np.sum(mask, axis=1) / subpixel_count
+
+        elif profile_type == 'Gauss':
+            sigma = rad / (np.sqrt(2 * np.log(2))) # The passed radius is the half width at half maximum (HWHM)
+            brightness = np.exp(-0.5 * r2 / sigma**2)
+            # brightness[~mask] = 0  # zero outside circle
+            a[i, :] = np.mean(brightness, axis=1)
+
+        elif profile_type == 'LD':
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                cos_theta = np.sqrt(1 - r2 / rad**2)
+                cos_theta = np.nan_to_num(cos_theta, nan=0.0)
+            LD_profile = (1 - LD * (1 - 1.5 * cos_theta)) / (2 * np.pi)
+            LD_profile[~mask] = 0
+            a[i, :] = np.mean(LD_profile, axis=1)
+
+    # Normalize total brightness
+    a = a / np.sum(a)
+
+    return a
 
 # Function to define photonic lantern device
 def create_photonic_lantern_device(

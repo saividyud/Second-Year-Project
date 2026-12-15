@@ -77,6 +77,7 @@ class PhotonicLanternDevice:
         # Calculating the angular extent of the photonic lantern device
         self.diffraction_limit = 1.22 * self.WAV_MIDDLE * 1e-9 / self.DIAMETER / self.MAS_TO_RAD # [mas]
         self.angular_extent = self.R_CORE / self.FOCAL_LENGTH / self.MAS_TO_RAD + self.diffraction_limit # [mas]
+        self.accept_images = False
 
     def create_photonic_lantern_device(
         self,
@@ -154,8 +155,10 @@ class PhotonicLanternDevice:
             FOCAL_LENGTH=FOCAL_LENGTH,
             N_SPEC=N_SPEC)
 
-    def calculate_photonic_lantern_outputs(self, positions : np.ndarray, spectra : np.ndarray, noise : float | None = None, seed : float | int = 0) -> np.ndarray:
+    def compute_point(self, positions : np.ndarray, spectra : np.ndarray) -> np.ndarray:
         '''
+        Computes the outputs of the photonic lantern given a set of point sources with positions and spectra.
+
         Parameters
         ----------
         positions : np.ndarray
@@ -174,14 +177,6 @@ class PhotonicLanternDevice:
         # Initializing list of projected bodies
         combined_projected = np.zeros((self.N_PORTS, self.N_PORTS, self.N_SPEC), dtype=np.complex128)
 
-        # If a noise level is provided, initializing the random number generator
-        rng = np.random.default_rng(seed)
-
-        if noise is not None:
-            NOISE = noise
-        else:
-            NOISE = 0
-
         # Iterating through each body in the scene
         for i in range(N_BODIES):
             # Projecting the body onto the OTF
@@ -192,7 +187,6 @@ class PhotonicLanternDevice:
 
         # Passing the combined projected bodies 
         outputs = self.device.calculate_outputs(combined_projected.transpose(2, 0, 1))
-        outputs *= 1 + NOISE * rng.standard_normal(outputs.shape)
 
         return outputs
 
@@ -219,5 +213,67 @@ class PhotonicLanternDevice:
         # Passing the projected bodies through the device: I = T C T^H for each wavelength (equivalent to self.device.calculate_outputs, which is slow with a batch dimension)
         T = self.device.matrix # (N_SPEC, N_PORTS, N_PORTS)
         outputs = np.real(np.einsum('wkn,wknb->bwk', T.conj(), np.tensordot(T, projected, axes=([2], [0])))) # (N_BODIES, N_SPEC, N_PORTS)
+
+        return outputs
+
+    def create_image_grid(self, FOV : float, N_IMAGE : int) -> np.ndarray:
+        '''
+        Initializes a response grid for point sources.
+
+        Parameters
+        ----------
+        FOV : float
+            Field of view of the image grid [mas]
+        N_IMAGE : int
+            Number of pixels in the image grid
+
+        Returns
+        -------
+        image_grid : np.ndarray
+            Image grid (N_PORTS x N_PORTS x N_IMAGE x N_IMAGE)
+        '''
+        self.FOV = FOV
+        self.N_IMAGE = N_IMAGE
+
+        # Resolution of the image
+        self.RESOLUTION = self.FOV / (self.N_IMAGE - 1) # [mas/pixel]
+
+        # Defining the image grid (pixels)
+        x_image = np.linspace(-self.FOV/2, self.FOV/2, self.N_IMAGE)
+        y_image = np.linspace(-self.FOV/2, self.FOV/2, self.N_IMAGE)
+        self.X_IMAGE, self.Y_IMAGE = np.meshgrid(x_image, y_image)
+
+        edge_image = self.FOV/2 + self.RESOLUTION/2
+        self.image_extent = [-edge_image, edge_image, -edge_image, edge_image]
+
+        # Computing the response grid for point sources
+        out_grid = self.scene_projector.compute_point_grid(self.FOV * self.MAS_TO_RAD, self.N_IMAGE)
+
+        self.accept_images = True
+
+        return out_grid
+
+    def compute_image(self, images : np.ndarray) -> np.ndarray:
+        '''
+        Computes the outputs of the photonic lantern given a set of images that vary as a function of wavelength.
+
+        Parameters
+        ----------
+        images : np.ndarray
+            Array of images over the same wavelength range (N_SPEC x N_IMAGE x M_IMAGE)
+
+        Returns
+        -------
+        outputs : np.ndarray
+            Array of output spectra from each photonic lantern port (N_SPEC x N_PORTS)
+        '''
+        if not self.accept_images:
+            raise ValueError('Image grid has not been created. Please call create_image_grid() first.')
+
+        # Passing the images into the scene projector to create projections at each wavelength
+        projections = self.scene_projector.compute_scene_from_image(images)
+
+        # Passing the projections to the device to calculate the outputs
+        outputs = self.device.calculate_outputs(projections)
 
         return outputs

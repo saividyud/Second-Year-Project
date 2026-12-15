@@ -68,13 +68,13 @@ class PhotonicLanternNoise:
         The seed for the random number generator (default is 42)
     '''
 
-    def __init__(self, lantern: PhotonicLanternDevice, DT: float, N_FRAMES_PER_EXP: int, N_EXP: int, 
-                 SIGMA_JITTER: float, TAU_JITTER: float,
-                 WAV_RANGE: np.ndarray, THROUGHPUT: float, flux_units: u.Unit = u.erg / u.s / u.cm**2 / u.um, 
-                 N_PIXELS: int = 4, DARK_CURRENT: float = 80, N_DARK_FRAMES: int = 100,
-                 EXCESS_NOISE: float = 1.25,
-                 N_READS : int = 1, READ_NOISE : float = 1,
-                 seed: int = 42):
+    def __init__(self, lantern : PhotonicLanternDevice, DT : float, N_FRAMES_PER_EXP : int, N_EXP : int,
+                 SIGMA_JITTER : float, TAU_JITTER : float,
+                 WAV_RANGE : np.ndarray, THROUGHPUT : float, flux_units : u.Unit = u.erg / u.s / u.cm**2 / u.um,
+                 N_PIXELS : int = 4, DARK_CURRENT : float = 80, N_DARK_FRAMES : int = 100,
+                 EXCESS_NOISE : float = 1.25,
+                 N_READS  : int = 1, READ_NOISE  : float = 1,
+                 seed : int = 42):
         self.lantern = lantern
 
         self.DT = DT
@@ -117,8 +117,10 @@ class PhotonicLanternNoise:
 
         self.noise_terms = []
 
-    def calculate_photonic_lantern_outputs_with_noise(self, positions : np.ndarray, spectra : np.ndarray) -> np.ndarray:
+    def compute_point_with_noise(self, positions : np.ndarray, spectra : np.ndarray) -> np.ndarray:
         '''
+        Computes the outputs of the photonic lantern with noise added, given a set of point sources with positions and spectra.
+
         Parameters
         ----------
         positions : np.ndarray
@@ -137,11 +139,83 @@ class PhotonicLanternNoise:
         )}
 
         # Calculating the outputs of the photonic lantern without noise
-        self.static_outputs = self.lantern.calculate_photonic_lantern_outputs(positions, spectra) / self.norm[:, np.newaxis]  # Normalizing the outputs by the total light coming through the photonic lantern
+        self.static_outputs = self.lantern.compute_point(positions, spectra) / self.norm[:, np.newaxis]  # Normalizing the outputs by the total light coming through the photonic lantern
 
         # Stage 1: expected flux per exposure with jitter noise (N_EXP x N_SPEC x N_PORTS)
         if 'jitter' in self.noise_terms:
             flux = self._add_jitter_noise(positions, spectra, rngs['jitter'])
+        else:
+            flux = np.broadcast_to(self.static_outputs, (self.N_EXP,) + self.static_outputs.shape).copy()
+
+        # Converting to counts before proceeding
+        self.expected_counts = flux * self.flux_to_counts[np.newaxis, :, np.newaxis]
+        counts = self.expected_counts.copy()
+
+        # Initializing the dark frames array to store the dark current noise for each exposure
+        dark_frames = None
+
+        # Stage 2: adding photon noise
+        if 'photon' in self.noise_terms:
+            counts = self._add_photon_noise(self.expected_counts, rngs['photon'])
+
+        # Stage 3: adding dark current noise
+        if 'dark_current' in self.noise_terms:
+            counts = self._add_dark_current_noise(counts, rngs['dark_sci'], science=True)
+            dark_frames = self._add_dark_current_noise(counts, rngs['dark_cal'], science=False)
+
+        # Stage 4: adding avalanche gain noise
+        if 'avalanche_gain' in self.noise_terms:
+            counts = self._add_avalanche_gain_noise(counts, rngs['gain_sci'])
+            if dark_frames is not None:
+                dark_frames = self._add_avalanche_gain_noise(dark_frames, rngs['gain_cal'])
+
+        # Stage 5: adding read noise
+        if 'read_noise' in self.noise_terms:
+            counts = self._add_read_noise(counts, rngs['read_sci'])
+            if dark_frames is not None:
+                dark_frames = self._add_read_noise(dark_frames, rngs['read_cal'])
+
+        # Computing a final master dark frame by averaging the dark frames
+        self.master_dark_frame = dark_frames.mean(axis=0) if dark_frames is not None else np.zeros(counts.shape[1:])
+        self.noisy_outputs = counts - self.master_dark_frame[np.newaxis]
+
+        return self.noisy_outputs
+
+    def compute_image_with_noise(self, images : np.ndarray) -> np.ndarray:
+        '''
+        Computes the outputs of the photonic lantern with noise added, given a set of images that vary as a function of wavelength.
+
+        Parameters
+        ----------
+        images : np.ndarray
+            Array of images over the same wavelength range (N_SPEC x N_IMAGE x N_IMAGE)
+
+        Returns
+        -------
+        noisy_outputs : np.ndarray
+            Array of output spectra from each photonic lantern port in counts (N_EXP x N_SPEC x N_PORTS)
+        '''
+        # Checking some important parameters
+        if not self.lantern.accept_images:
+            raise ValueError('The photonic lantern device has not been set up to accept images. Please run `.create_image_grid()` in the PhotonicLanternDevice class.')
+
+        if images.shape[0] != self.lantern.N_SPEC:
+            raise ValueError(f'The number of wavelength channels in the images ({images.shape[0]}) does not match the number of wavelength channels in the photonic lantern device ({self.lantern.N_SPEC}).')
+
+        if images.shape[1] != self.lantern.N_IMAGE or images.shape[2] != self.lantern.N_IMAGE:
+            raise ValueError(f'The image dimensions ({images.shape[1]} x {images.shape[2]}) do not match the expected dimensions of the photonic lantern device ({self.lantern.N_IMAGE} x {self.lantern.N_IMAGE}).')
+
+        # Defining RNGs for each different noise term and different ones for science vs calibration
+        rngs = {name: np.random.default_rng([self.seed, k]) for k, name in enumerate(
+            ['jitter', 'photon', 'dark_sci', 'dark_cal', 'gain_sci', 'gain_cal', 'read_sci', 'read_cal']
+        )}
+
+        # Calculating the outputs of the photonic lantern without noise
+        self.static_outputs = self.lantern.compute_image(images) / self.norm[:, np.newaxis]  # Normalizing the outputs by the total light coming through the photonic lantern
+
+        # Stage 1: expected flux per exposure with jitter noise (N_EXP x N_SPEC x N_PORTS)
+        if 'jitter' in self.noise_terms:
+            flux = self._add_jitter_noise_for_images(images, rngs['jitter'])
         else:
             flux = np.broadcast_to(self.static_outputs, (self.N_EXP,) + self.static_outputs.shape).copy()
 
@@ -249,7 +323,7 @@ class PhotonicLanternNoise:
 
         return self.noise_terms
 
-    def _add_jitter_noise(self, positions: np.ndarray, spectra: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    def _add_jitter_noise(self, positions : np.ndarray, spectra : np.ndarray, rng : np.random.Generator) -> np.ndarray:
         '''
         Generates correlated tip/tilt jitter noise using an Ornstein-Uhlenbeck process.
 
@@ -295,14 +369,85 @@ class PhotonicLanternNoise:
             jittered_positions = jittered_positions.reshape(-1, 2)
 
             # Calculating the jittered exposure outputs
-            jittered_exposures[i] = self.lantern.calculate_photonic_lantern_outputs(jittered_positions, frame_spectra)
+            jittered_exposures[i] = self.lantern.compute_point(jittered_positions, frame_spectra)
 
         # Normalizing the outputs by the total light coming through the photonic lantern
         jittered_exposures /= self.norm[np.newaxis, :, np.newaxis]
 
         return jittered_exposures
 
-    def _add_photon_noise(self, expected_counts: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    def _add_jitter_noise_for_images(self, images : np.ndarray, rng : np.random.Generator) -> np.ndarray:
+        '''
+        Generates correlated tip/tilt jitter noise using an Ornstein-Uhlenbeck process.
+
+        Parameters
+        ----------
+        images : np.ndarray
+            Array of images over the same wavelength range (N_SPEC x N_IMAGE x N_IMAGE)
+        rng : np.random.Generator
+            Random number generator for reproducibility
+
+        Returns
+        -------
+        jittered_exposures : np.ndarray
+            Array of shape (N_EXP, N_SPEC, N_PORTS) containing the jittered exposures for each exposure and frame
+        '''
+        if 'jitter' not in self.noise_terms:
+            raise ValueError('Jitter noise has not been included in the noise model. Please call `include_jitter` method first.')
+
+        # AR(1) / Ornstein-Uhlenbeck process
+        alpha = np.exp(-self.DT/self.TAU_JITTER)
+
+        # Defining the jittered positions for each frame in the exposure (N_FRAMES, N_BODIES, 2)
+        offsets = np.zeros((self.N_FRAMES, 2))
+        offsets[0] = self.SIGMA_JITTER * rng.standard_normal(2)
+        for t in range(1, self.N_FRAMES):
+            offsets[t] = alpha * offsets[t-1] + np.sqrt(1 - alpha**2) * self.SIGMA_JITTER * rng.standard_normal(2)
+
+        # Introducing padding
+        pad = int(np.ceil(5 * self.SIGMA_JITTER / self.lantern.RESOLUTION)) # 5-sigma padding
+        images = np.pad(images, ((0, 0), (pad, pad), (pad, pad)))
+
+        # New number of pixels after padding
+        N_IMAGE_PADDED = self.lantern.N_IMAGE + 2*pad
+
+        # Computing the Fourier frequency grid
+        f = np.fft.fftfreq(N_IMAGE_PADDED, d=self.lantern.RESOLUTION) # Rows
+
+        # Computing the Fourier transform of the images
+        images_ft = np.fft.fft2(images)
+
+        # Calculating the photonic lantern outputs for each frame in the exposure with the jittered positions
+        jittered_exposures = np.zeros((self.N_EXP, self.lantern.N_SPEC, self.lantern.N_PORTS)) # (N_FRAMES, N_SPEC, N_PORTS)
+
+        # Iterating through each exposure
+        for i in tqdm(range(self.N_EXP)):
+            # Extracting the positions for each frame in this exposure
+            jittered_offsets = offsets[i*self.N_FRAMES_PER_EXP : (i+1)*self.N_FRAMES_PER_EXP]
+            jittered_offsets = jittered_offsets.reshape(-1, 2)
+
+            # Defining the Fourier transform of the jittered images
+            Ex = np.exp(-2j * np.pi * np.outer(jittered_offsets[:, 0], f)) # (N_FRAMES_PER_EXP x N_IMAGE)
+            Ey = np.exp(-2j * np.pi * np.outer(jittered_offsets[:, 1], f)) # (N_FRAMES_PER_EXP x N_IMAGE)
+
+            # Creating the kernel for the convolution
+            kernel = Ey.T @ Ex / len(jittered_offsets) # (N_IMAGE x N_IMAGE)
+
+            # Convolving the images with the kernel in Fourier space
+            jittered_images_ft = images_ft * kernel
+
+            # Inverse Fourier transform to get the jittered images
+            jittered_images = np.fft.ifft2(jittered_images_ft).real[:, pad:pad+self.lantern.N_IMAGE, pad:pad+self.lantern.N_IMAGE] # (N_SPEC x N_IMAGE x N_IMAGE)
+
+            # Calculating the jittered exposure outputs
+            jittered_exposures[i] = self.lantern.compute_image(jittered_images)
+
+        # Normalizing the outputs by the total light coming through the photonic lantern
+        jittered_exposures /= self.norm[np.newaxis, :, np.newaxis]
+
+        return jittered_exposures    
+
+    def _add_photon_noise(self, expected_counts : np.ndarray, rng : np.random.Generator) -> np.ndarray:
         '''
         Adds photon noise to the outputs of the photonic lantern.
 
@@ -326,7 +471,7 @@ class PhotonicLanternNoise:
 
         return photon_noise
 
-    def _add_dark_current_noise(self, expected_counts: np.ndarray, rng: np.random.Generator, science: bool = True) -> np.ndarray:
+    def _add_dark_current_noise(self, expected_counts : np.ndarray, rng : np.random.Generator, science : bool = True) -> np.ndarray:
         '''
         Adds dark current noise to the outputs of the photonic lantern.
 
@@ -355,7 +500,7 @@ class PhotonicLanternNoise:
 
         return dark_current
 
-    def _add_avalanche_gain_noise(self, counts: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    def _add_avalanche_gain_noise(self, counts : np.ndarray, rng : np.random.Generator) -> np.ndarray:
         '''
         Adds avalanche gain noise to the outputs of the photonic lantern.
 
@@ -382,7 +527,7 @@ class PhotonicLanternNoise:
 
         return avalanche_gain
 
-    def _add_read_noise(self, counts: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    def _add_read_noise(self, counts : np.ndarray, rng : np.random.Generator) -> np.ndarray:
         '''
         Adds read noise to the outputs of the photonic lantern.
 
@@ -406,7 +551,7 @@ class PhotonicLanternNoise:
 
         return read_noise
 
-    def predict_noise(self, expected_counts: np.ndarray = None) -> dict:
+    def predict_noise(self, expected_counts : np.ndarray = None) -> dict:
         '''
         Predicts the variance across exposures of the dark-subtracted outputs, broken down by noise term.
 
@@ -414,7 +559,7 @@ class PhotonicLanternNoise:
         ----------
         expected_counts : np.ndarray, optional
             Expected counts per exposure (N_EXP x N_SPEC x N_PORTS). Defaults to the array stored by the
-            last call to `calculate_photonic_lantern_outputs_with_noise`.
+            last call to `compute_point_with_noise`.
 
         Returns
         -------
@@ -425,7 +570,7 @@ class PhotonicLanternNoise:
         '''
         if expected_counts is None:
             if not hasattr(self, 'expected_counts'):
-                raise ValueError('Run `calculate_photonic_lantern_outputs_with_noise` first, or pass `expected_counts`.')
+                raise ValueError('Run `compute_point_with_noise` or `compute_imagewith` first, or pass `expected_counts`.')
             expected_counts = self.expected_counts
 
         terms = self.noise_terms

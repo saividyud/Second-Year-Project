@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import scipy.optimize as optimize
+from scipy.signal import lfilter
 import pandas as pd
 
 from tqdm import tqdm
@@ -52,6 +53,13 @@ class PhotonicLanternNoise:
     flux_units : astropy.units.Unit
         The units of the flux [erg/s/cm^2/nm]
 
+    N_PIXELS_PSF : float, optional
+        The number of pixels in the PSF camera (default is None, in which case the PSF camera is not simulated)
+    DT_PSF : float, optional
+        Time per frame of the PSF camera [s] (default is None, in which case the PSF camera is not simulated)
+    FOV_PSF : float, optional
+        Field of view of the PSF camera [mas] (default is None, in which case the PSF camera is not simulated)
+
     N_PIXELS : int, optional
         The number of pixels in a trace (per wavelength channel per port) (default is 4)
     DARK_CURRENT : float, optional
@@ -83,11 +91,13 @@ class PhotonicLanternNoise:
     _JITTER_CACHE = {}
 
     # Bump this whenever the jitter algorithm changes, so stale cached results are not reused
-    _JITTER_CACHE_VERSION = 1
+    # (v2: OU process generated with scipy.signal.lfilter, which draws the random numbers in a different order)
+    _JITTER_CACHE_VERSION = 2
 
     def __init__(self, lantern : PhotonicLanternDevice, DT : float, N_FRAMES_PER_EXP : int, N_EXP : int,
                  SIGMA_JITTER : float, TAU_JITTER : float,
                  WAV_RANGE : np.ndarray, THROUGHPUT : float, flux_units : u.Unit = u.erg / u.s / u.cm**2 / u.um,
+                 N_PIXELS_PSF : int = None, DT_PSF : float = None, FOV_PSF : float = None,
                  N_PIXELS : int = 4, DARK_CURRENT : float = 80, N_DARK_FRAMES : int = 100,
                  EXCESS_NOISE : float = 1.25,
                  N_READS  : int = 1, READ_NOISE  : float = 1,
@@ -107,6 +117,7 @@ class PhotonicLanternNoise:
         self.N_FRAMES = self.N_FRAMES_PER_EXP * self.N_EXP
         # Computing total exposure time per exposure
         self.T_EXP = self.N_FRAMES_PER_EXP * self.DT * u.s # [s]
+        self.TIMES_FRAMES = np.arange(0, self.T_EXP.value, self.DT) # [s], times of each frame in the exposure
 
         self.SIGMA_JITTER = SIGMA_JITTER
         self.TAU_JITTER = TAU_JITTER
@@ -114,6 +125,27 @@ class PhotonicLanternNoise:
         self.WAV_RANGE = WAV_RANGE
         self.THROUGHPUT = THROUGHPUT
         self.flux_units = flux_units
+
+        self.N_PIXELS_PSF = N_PIXELS_PSF
+        self.DT_PSF = DT_PSF
+        self.FOV_PSF = FOV_PSF
+        self.calibrate_jitter = False
+
+        if self.N_PIXELS_PSF is not None and self.DT_PSF is not None and self.FOV_PSF is not None:
+            self.calibrate_jitter = True
+
+            self.N_EXP_PSF = self.N_EXP # [frames], number of exposures for PSF simulation same as the observation
+            self.N_FRAMES_PER_EXP_PSF = int(self.T_EXP.value / self.DT_PSF) # [frames], number of frames per exposure for PSF simulation
+            self.N_FRAMES_PSF = self.N_FRAMES_PER_EXP_PSF * self.N_EXP_PSF # [frames], total number of frames for PSF simulation
+            self.TIMES_FRAMES_PSF = np.arange(0, self.T_EXP.value, self.DT_PSF) # [s], times of each frame in the PSF exposure
+
+            self.N_EXP_SUBSTEP = self.N_EXP # [frames], number of exposures for substep simulation same as the observation
+            self.DT_SUBSTEP = np.min(self.DT, self.DT_PSF)/10 # [s], substep time for jitter simulation (10x smaller than the smallest frame time)
+            self.N_FRAMES_PER_EXP_SUBSTEP = int(self.T_EXP.value / self.DT_SUBSTEP) # [frames], number of substep frames per exposure
+            self.N_FRAMES_SUBSTEP = self.N_FRAMES_PER_EXP_SUBSTEP * self.N_EXP_SUBSTEP # [frames], total number of frames for substep simulation
+            self.TIMES_FRAMES_SUBSTEP = np.arange(0, self.T_EXP.value, self.DT_SUBSTEP) # [s], times of each substep frame in the exposure
+            
+            print('Calibrating jitter using PSF camera simulation with passed parameters.')
 
         self.N_PIXELS = N_PIXELS
         self.DARK_CURRENT = DARK_CURRENT
@@ -489,30 +521,81 @@ class PhotonicLanternNoise:
             for f in Path(cache_dir).glob('jitter_*.npz'):
                 f.unlink()
 
-    def _generate_jitter_offsets(self, rng : np.random.Generator) -> np.ndarray:
+    @staticmethod
+    def ou_track(n : int, dt : float, tau : float, sigma : float, rng : np.random.Generator) -> np.ndarray:
         '''
-        Generates correlated tip/tilt jitter offsets for every frame using an Ornstein-Uhlenbeck (AR(1)) process.
+        Samples a 2D Ornstein-Uhlenbeck (AR(1)) process at a uniform time step, vectorized with `scipy.signal.lfilter`.
+        Each axis is independent, starts from the stationary distribution N(0, sigma^2), and evolves as
+        x[t] = alpha * x[t-1] + sqrt(1 - alpha^2) * sigma * z[t], with alpha = exp(-dt / tau).
 
         Parameters
         ----------
+        n : int
+            Number of samples
+        dt : float
+            Time step between samples [s]
+        tau : float
+            Correlation time of the process [s]
+        sigma : float
+            Stationary standard deviation per axis [mas]
         rng : np.random.Generator
             Random number generator for reproducibility
 
         Returns
         -------
-        offsets : np.ndarray
-            Array of tip/tilt offsets for each frame [mas] (N_FRAMES x 2)
+        track : np.ndarray
+            Array of offsets at each time step [mas] (n x 2)
         '''
-        # AR(1) / Ornstein-Uhlenbeck process
-        alpha = np.exp(-self.DT/self.TAU_JITTER)
+        alpha = np.exp(-dt / tau)
 
-        # Starting from the stationary distribution, then evolving frame by frame (N_FRAMES, 2)
-        offsets = np.zeros((self.N_FRAMES, 2))
-        offsets[0] = self.SIGMA_JITTER * rng.standard_normal(2)
-        for t in range(1, self.N_FRAMES):
-            offsets[t] = alpha * offsets[t-1] + np.sqrt(1 - alpha**2) * self.SIGMA_JITTER * rng.standard_normal(2)
+        # Driving noise: the first sample is drawn from the stationary distribution, the rest are the AR(1) innovations
+        z = rng.standard_normal((n, 2))
+        w = np.sqrt(1 - alpha**2) * sigma * z
+        w[0] = sigma * z[0]
 
-        return offsets
+        # y[t] = alpha * y[t-1] + w[t], with y[-1] = 0 so that y[0] = w[0]
+        return lfilter([1.0], [1.0, -alpha], w, axis=0)
+
+    def _generate_jitter_offsets(self, rng : np.random.Generator, n : Optional[int] = None, dt : Optional[float] = None) -> np.ndarray:
+        '''
+        Generates correlated tip/tilt jitter offsets using an Ornstein-Uhlenbeck (AR(1)) process.
+
+        Parameters
+        ----------
+        rng : np.random.Generator
+            Random number generator for reproducibility
+        n : int, optional
+            Number of samples (default is N_FRAMES, one per photonic lantern frame)
+        dt : float, optional
+            Time step between samples [s] (default is DT, the photonic lantern frame time)
+
+        Returns
+        -------
+        offsets : np.ndarray
+            Array of tip/tilt offsets for each sample [mas] (n x 2)
+        '''
+        n = self.N_FRAMES if n is None else n
+        dt = self.DT if dt is None else dt
+
+        return self.ou_track(n, dt, self.TAU_JITTER, self.SIGMA_JITTER, rng)
+
+    def jitter_calibration(self) -> np.ndarray:
+        '''
+        Calculates the contributions to jitter using a PSF camera.
+
+        Parameters
+        ----------
+
+        Returns
+        -------
+        jitter_noise : np.ndarray
+            Array of jitter noise contributions for each exposure (N_EXP, N_SPEC, N_PORTS)
+        '''
+        if not self.calibrate_jitter:
+            raise ValueError('Jitter calibration has not been set up. Please provide PSF camera parameters (N_PIXELS_PSF, DT_PSF, FOV_PSF) when initializing the PhotonicLanternNoise class.')
+
+        
+        
 
     def _add_jitter_noise(self, positions : np.ndarray, spectra : np.ndarray, rng : np.random.Generator) -> np.ndarray:
         '''
@@ -581,7 +664,19 @@ class PhotonicLanternNoise:
             raise ValueError('Jitter noise has not been included in the noise model. Please call `include_jitter` method first.')
 
         # Generating the jitter offsets for each frame (N_FRAMES, 2)
-        self.jittered_offsets = self._generate_jitter_offsets(rng)
+        if self.calibrate_jitter:
+            # Using the substep jitter offsets for the PSF camera simulation
+            substep_offsets = self._generate_jitter_offsets(rng, n=self.N_FRAMES_SUBSTEP, dt=self.DT_SUBSTEP)
+
+            # Averaging the substep offsets to get the jitter offsets for the photonic lantern frames
+            self.jittered_offsets = np.zeros((self.N_FRAMES, 2))
+            for i in range(self.N_EXP):
+                for j in range(self.N_FRAMES_PER_EXP):
+                    substep_start = i*self.N_FRAMES_PER_EXP_SUBSTEP + j*(self.N_FRAMES_PER_EXP_SUBSTEP // self.N_FRAMES_PER_EXP)
+                    substep_end = substep_start + (self.N_FRAMES_PER_EXP_SUBSTEP // self.N_FRAMES_PER_EXP)
+                    self.jittered_offsets[i*self.N_FRAMES_PER_EXP + j] = substep_offsets[substep_start:substep_end].mean(axis=0)
+        else:
+            self.jittered_offsets = self._generate_jitter_offsets(rng)
 
         # Introducing padding
         pad = int(np.ceil(5 * self.SIGMA_JITTER / self.lantern.RESOLUTION)) # 5-sigma padding

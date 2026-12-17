@@ -78,7 +78,8 @@ class PhotonicLanternNoise:
     '''
 
     # In-memory jitter cache shared by all instances, so a new instance with different detector
-    # parameters (but the same jitter inputs) reuses the jitter exposures: {key: (N_EXP x N_SPEC x N_PORTS)}
+    # parameters (but the same jitter inputs) reuses the jitter exposures:
+    # {key: (flux (N_EXP x N_SPEC x N_PORTS), offsets (N_FRAMES x 2))}
     _JITTER_CACHE = {}
 
     # Bump this whenever the jitter algorithm changes, so stale cached results are not reused
@@ -414,6 +415,7 @@ class PhotonicLanternNoise:
     def _cached_jitter(self, kind : str, inputs : dict, compute : Callable[[], np.ndarray]) -> np.ndarray:
         '''
         Returns the jitter exposures from the cache (memory, then disk) if available, otherwise computes and stores them.
+        The jitter offsets are cached alongside the exposures, and restored to `self.jittered_offsets` on a cache hit.
 
         Parameters
         ----------
@@ -431,30 +433,42 @@ class PhotonicLanternNoise:
         '''
         if not self.use_jitter_cache:
             self.jitter_cache_hit = False
-            return compute()
+            return compute() # Also sets self.jittered_offsets
 
         key, description = self._jitter_cache_key(kind, inputs)
         self.jitter_cache_key = key
 
         # 1. Memory
         if key in self._JITTER_CACHE:
+            flux, offsets = self._JITTER_CACHE[key]
+            self.jittered_offsets = offsets.copy()
             self.jitter_cache_hit = True
-            return self._JITTER_CACHE[key].copy()
+            return flux.copy()
 
         # 2. Disk
         path = self.jitter_cache_dir / f'jitter_{key}.npz' if self.jitter_cache_dir is not None else None
         if path is not None and path.exists():
             with np.load(path, allow_pickle=False) as data:
                 flux = data['flux']
-            self._JITTER_CACHE[key] = flux
+                offsets = data['offsets'] if 'offsets' in data.files else None
+
+            # Files cached before offsets were stored: regenerate the offsets from the jitter RNG stream
+            # (the same [seed, 0] stream used in the compute_*_with_noise methods) and re-save the file
+            if offsets is None:
+                offsets = self._generate_jitter_offsets(np.random.default_rng([self.seed, 0]))
+                np.savez(path, flux=flux, offsets=offsets, params=np.array(description))
+
+            self._JITTER_CACHE[key] = (flux, offsets)
+            self.jittered_offsets = offsets.copy()
             self.jitter_cache_hit = True
             return flux.copy()
 
-        # 3. Compute and store
+        # 3. Compute (which sets self.jittered_offsets) and store
         flux = compute()
-        self._JITTER_CACHE[key] = flux.copy()
+        offsets = self.jittered_offsets.copy()
+        self._JITTER_CACHE[key] = (flux.copy(), offsets)
         if path is not None:
-            np.savez(path, flux=flux, params=np.array(description))
+            np.savez(path, flux=flux, offsets=offsets, params=np.array(description))
         self.jitter_cache_hit = False
 
         return flux
@@ -522,10 +536,10 @@ class PhotonicLanternNoise:
             raise ValueError('Jitter noise has not been included in the noise model. Please call `include_jitter` method first.')
 
         # Generating the jitter offsets for each frame (N_FRAMES, 2)
-        offsets = self._generate_jitter_offsets(rng)
+        self.jittered_offsets = self._generate_jitter_offsets(rng)
 
         # Offsetting the poisitions of the body to create the jittered positions for each frame in the exposure
-        jitter = positions[np.newaxis, :, :] + offsets[:, np.newaxis, :] # (N_FRAMES, N_BODIES, 2)
+        jitter = positions[np.newaxis, :, :] + self.jittered_offsets[:, np.newaxis, :] # (N_FRAMES, N_BODIES, 2)
 
         # Calculating the photonic lantern outputs for each frame in the exposure with the jittered positions
         jittered_exposures = np.zeros((self.N_EXP, self.lantern.N_SPEC, self.lantern.N_PORTS)) # (N_FRAMES, N_SPEC, N_PORTS)
@@ -567,7 +581,7 @@ class PhotonicLanternNoise:
             raise ValueError('Jitter noise has not been included in the noise model. Please call `include_jitter` method first.')
 
         # Generating the jitter offsets for each frame (N_FRAMES, 2)
-        offsets = self._generate_jitter_offsets(rng)
+        self.jittered_offsets = self._generate_jitter_offsets(rng)
 
         # Introducing padding
         pad = int(np.ceil(5 * self.SIGMA_JITTER / self.lantern.RESOLUTION)) # 5-sigma padding
@@ -588,7 +602,7 @@ class PhotonicLanternNoise:
         # Iterating through each exposure
         for i in tqdm(range(self.N_EXP)):
             # Extracting the positions for each frame in this exposure
-            jittered_offsets = offsets[i*self.N_FRAMES_PER_EXP : (i+1)*self.N_FRAMES_PER_EXP]
+            jittered_offsets = self.jittered_offsets[i*self.N_FRAMES_PER_EXP : (i+1)*self.N_FRAMES_PER_EXP]
             jittered_offsets = jittered_offsets.reshape(-1, 2)
 
             # Defining the Fourier transform of the jittered images
@@ -610,7 +624,7 @@ class PhotonicLanternNoise:
         # Normalizing the outputs by the total light coming through the photonic lantern
         jittered_exposures /= self.norm[np.newaxis, :, np.newaxis]
 
-        return jittered_exposures    
+        return jittered_exposures
 
     def _add_photon_noise(self, expected_counts : np.ndarray, rng : np.random.Generator) -> np.ndarray:
         '''

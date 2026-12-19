@@ -19,9 +19,9 @@ import astropy.units as u
 import astropy.constants as c
 
 # Custom libraries
-import functions
-from PhotonicLanternDevice import PhotonicLanternDevice
-from PSFCalibration import PSFCalibration
+from . import functions
+from .PhotonicLanternDevice import PhotonicLanternDevice
+from .PSFCalibration import PSFCalibration
 
 class PhotonicLanternNoise:
     '''
@@ -83,8 +83,9 @@ class PhotonicLanternNoise:
     use_jitter_cache : bool, optional
         Whether to reuse previously computed jitter exposures with identical inputs (default is True)
     jitter_cache_dir : str or Path, optional
-        Directory in which to also store jitter exposures on disk, so they persist between sessions
-        (default is None, in which case the cache is held in memory only)
+        Directory in which to also store jitter exposures on disk, so they persist between sessions. Relative paths
+        are relative to the current working directory (default is '../cache/jitter_cache', the repository's cache
+        folder when running from notebooks/; pass an explicit path elsewhere, or None to cache in memory only)
     '''
 
     # In-memory jitter cache shared by all instances, so a new instance with different detector
@@ -105,7 +106,7 @@ class PhotonicLanternNoise:
                  EXCESS_NOISE : float = 1.25,
                  N_READS  : int = 1, READ_NOISE  : float = 1,
                  seed : int = 42,
-                 use_jitter_cache : bool = True, jitter_cache_dir : Optional[str] = './datafiles/jitter_cache'):
+                 use_jitter_cache : bool = True, jitter_cache_dir : Optional[str] = '../cache/jitter_cache'):
         
         self.lantern = lantern
 

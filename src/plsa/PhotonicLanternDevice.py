@@ -9,7 +9,7 @@ from PLsim.system.lantern import generate_unitary_matrix
 import hcipy as hc
 
 # Custom libraries
-import functions
+from . import functions
 
 class PhotonicLanternDevice:
     '''

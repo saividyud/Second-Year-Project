@@ -9,8 +9,8 @@ import sys
 import concurrent.futures as cf
 
 # Custom libraries
-import functions
-from PhotonicLanternDevice import PhotonicLanternDevice
+from . import functions
+from .PhotonicLanternDevice import PhotonicLanternDevice
 
 class PhotonicLanternFitting:
     '''
@@ -221,10 +221,9 @@ class PhotonicLanternFitting:
         '''
         star_x, star_y = x
         star_position = np.array([star_x, star_y])
-        star_flat_spectrum = np.ones(self.lantern.N_SPEC) # [arbitrary units]
 
         # Calculating the outputs of the star
-        star_outputs = self.lantern.calculate_photonic_lantern_outputs(np.array([star_position]), np.array([star_flat_spectrum]))
+        star_outputs = self.lantern.calculate_flat_outputs_per_body(np.array([star_position]))[0]
 
         # Computing the total intensities across all outputs as a function of wavelength
         single_total_intensities = np.sum(star_outputs, axis=1)
@@ -455,10 +454,7 @@ class PhotonicLanternFitting:
         # Extracting the spectra of the stars
         best_positions = stage2.x
 
-        flat_spectrum = np.ones(self.lantern.N_SPEC) # [arbitrary units]
-
-        star1_flat_output = self.lantern.calculate_photonic_lantern_outputs(np.array([[best_positions[0], best_positions[1]]]), np.array([flat_spectrum]))
-        star2_flat_output = self.lantern.calculate_photonic_lantern_outputs(np.array([[best_positions[2], best_positions[3]]]), np.array([flat_spectrum]))
+        star1_flat_output, star2_flat_output = self.lantern.calculate_flat_outputs_per_body(np.reshape(best_positions, (2, 2)))
 
         spectra, model_intensities = self._solve_spectra(star1_flat_output, star2_flat_output, self.observed_fractional_intensities)
 
@@ -614,7 +610,7 @@ class PhotonicLanternFitting:
         star2_spectrum = functions.create_spectrum(F_2, depth2, center2, width2, self.wavelength_range)
 
         # Calculating the outputs of the star positions
-        model_intensities = self.lantern.calculate_photonic_lantern_outputs(np.array([[x1, y1], [x2, y2]]), np.array([star1_spectrum, star2_spectrum]))
+        model_intensities = self.lantern.compute_point(np.array([[x1, y1], [x2, y2]]), np.array([star1_spectrum, star2_spectrum]))
 
         # Comparing absolute intensities (not fractions) so that the overall flux scale, and therefore Star 1's spectrum, is constrained.
         # Dividing by the observed total keeps the residuals on the same scale as the fractional intensities.

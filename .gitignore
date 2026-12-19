@@ -1,3 +1,17 @@
-.venv
-datafiles/
+# Environments and Python build artifacts
+.venv/
 __pycache__/
+*.egg-info/
+build/
+
+# macOS
+.DS_Store
+
+# Large inputs, caches and simulation outputs (not version controlled)
+data/
+cache/
+outputs/
+slurm/logs/
+
+# Jupyter
+.ipynb_checkpoints/

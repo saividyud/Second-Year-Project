@@ -21,6 +21,7 @@ import astropy.constants as c
 # Custom libraries
 import functions
 from PhotonicLanternDevice import PhotonicLanternDevice
+from PSFCalibration import PSFCalibration
 
 class PhotonicLanternNoise:
     '''
@@ -54,29 +55,9 @@ class PhotonicLanternNoise:
     flux_units : astropy.units.Unit
         The units of the flux [erg/s/cm^2/nm]
 
-    N_PIXELS_PSF : int, optional
-        The number of pixels across the PSF camera (stored for reference: the camera is simulated at the level of
-        centroids, not images) (default is None)
-    DT_PSF : float, optional
-        Integration time of one PSF camera frame [s]. Setting it turns on the simultaneous PSF camera, which can
-        have any integration time relative to DT (default is None, in which case the PSF camera is not simulated)
-    FOV_PSF : float, optional
-        Field of view of the PSF camera [mas] (stored for reference) (default is None)
-    WAV_PSF : float, optional
-        Central wavelength of the PSF camera [nm] (default is None, which uses the lantern's WAV_MIDDLE)
-    STREHL_PSF : float, optional
-        Strehl ratio at the PSF camera wavelength (default is 1)
-    PHOTON_RATE_PSF : float, optional
-        Number of photons per second detected by the PSF camera [photons/s] (default is None)
-    SIGMA_CENTROID_PSF : float, optional
-        Centroid error of one full PSF camera frame [mas]. Overrides the value computed from WAV_PSF, STREHL_PSF and
-        PHOTON_RATE_PSF, sigma = 0.42 (lambda/D) / sqrt(S N_ph) (default is None; if neither is available, the camera
-        measures the jitter perfectly)
-    SIGMA_NCP : float, optional
-        RMS per axis of the non-common-path jitter, which the lantern sees but the PSF camera does not [mas]
-        (default is 0)
-    TAU_NCP : float, optional
-        Correlation time of the non-common-path jitter [s] (default is None, which uses TAU_JITTER)
+    psf_calibration : PSFCalibration, optional
+        Simultaneous PSF camera used to measure the jitter for `jitter_calibration`, including the non-common-path
+        jitter it cannot see (default is None, in which case there is no PSF camera and no non-common-path jitter)
     N_JITTER_SUBSTEPS : int, optional
         Number of jitter samples per lantern frame, so that the motion during a frame is included (default is None:
         1 without the PSF camera, otherwise enough for at least 10 samples per frame of the faster detector)
@@ -118,15 +99,14 @@ class PhotonicLanternNoise:
     def __init__(self, lantern : PhotonicLanternDevice, DT : float, N_FRAMES_PER_EXP : int, N_EXP : int,
                  SIGMA_JITTER : float, TAU_JITTER : float,
                  WAV_RANGE : np.ndarray, THROUGHPUT : float, flux_units : u.Unit = u.erg / u.s / u.cm**2 / u.um,
-                 N_PIXELS_PSF : int = None, DT_PSF : float = None, FOV_PSF : float = None,
-                 WAV_PSF : float = None, STREHL_PSF : float = 1.0, PHOTON_RATE_PSF : float = None,
-                 SIGMA_CENTROID_PSF : float = None, SIGMA_NCP : float = 0.0, TAU_NCP : float = None,
+                 psf_calibration : Optional[PSFCalibration] = None,
                  N_JITTER_SUBSTEPS : int = None,
                  N_PIXELS : int = 4, DARK_CURRENT : float = 80, N_DARK_FRAMES : int = 100,
                  EXCESS_NOISE : float = 1.25,
                  N_READS  : int = 1, READ_NOISE  : float = 1,
                  seed : int = 42,
                  use_jitter_cache : bool = True, jitter_cache_dir : Optional[str] = './datafiles/jitter_cache'):
+        
         self.lantern = lantern
 
         self.use_jitter_cache = use_jitter_cache
@@ -154,28 +134,29 @@ class PhotonicLanternNoise:
         self.SIGMA_JITTER = SIGMA_JITTER
         self.TAU_JITTER = TAU_JITTER
 
-        # Non-common-path tip/tilt jitter (seen by the lantern only)
-        self.SIGMA_NCP = SIGMA_NCP
-        self.TAU_NCP = self.TAU_JITTER if TAU_NCP is None else TAU_NCP
-
         self.WAV_RANGE = WAV_RANGE
         self.THROUGHPUT = THROUGHPUT
         self.flux_units = flux_units
 
-        # PSF camera parameters (the camera is turned on by giving it an integration time)
-        self.N_PIXELS_PSF = N_PIXELS_PSF
-        self.DT_PSF = DT_PSF
-        self.FOV_PSF = FOV_PSF
-        self.WAV_PSF = self.lantern.WAV_MIDDLE if WAV_PSF is None else WAV_PSF
-        self.STREHL_PSF = STREHL_PSF
-        self.PHOTON_RATE_PSF = PHOTON_RATE_PSF
-        self.calibrate_jitter = self.DT_PSF is not None
+        # Simultaneous PSF camera (optional). It also defines the non-common-path jitter: the part of the jitter on the
+        # lantern's light path that the camera's separate light path does not see
+        self.psf = psf_calibration
+        self.calibrate_jitter = self.psf is not None
+
+        if self.calibrate_jitter:
+            # Setting up the camera's frames on this observation's clock, and the defaults that depend on the lantern
+            self.psf.attach(T_OBS=self.T_OBS, DIAMETER=self.lantern.DIAMETER, WAV_MIDDLE=self.lantern.WAV_MIDDLE,
+                            MAS_TO_RAD=self.lantern.MAS_TO_RAD, TAU_JITTER=self.TAU_JITTER)
+
+        # Non-common-path tip/tilt jitter (seen by the lantern only; none without a PSF camera)
+        self.SIGMA_NCP = self.psf.SIGMA_NCP if self.calibrate_jitter else 0.0
+        self.TAU_NCP = self.psf.TAU_NCP if self.calibrate_jitter else self.TAU_JITTER
 
         # Jitter substeps: the jitter is sampled N_JITTER_SUBSTEPS times per lantern frame. The substep divides DT
         # exactly, so every lantern frame and exposure starts and ends exactly on a substep edge (no fractional
         # weights and no drift for the lantern). Only the PSF camera, whose DT_PSF is arbitrary, needs fractional weights
         if N_JITTER_SUBSTEPS is None:
-            N_JITTER_SUBSTEPS = int(np.ceil(10 * self.DT / min(self.DT, self.DT_PSF))) if self.calibrate_jitter else 1
+            N_JITTER_SUBSTEPS = int(np.ceil(10 * self.DT / min(self.DT, self.psf.DT_PSF))) if self.calibrate_jitter else 1
         self.N_JITTER_SUBSTEPS = int(N_JITTER_SUBSTEPS)
         self.DT_SUBSTEP = self.DT / self.N_JITTER_SUBSTEPS # [s], time between jitter samples
         self.N_SUBSTEPS_PER_EXP = self.N_FRAMES_PER_EXP * self.N_JITTER_SUBSTEPS # number of jitter samples per exposure
@@ -183,33 +164,12 @@ class PhotonicLanternNoise:
         self.EDGES_SUBSTEPS = np.arange(self.N_SUBSTEPS + 1) * self.DT_SUBSTEP # [s], start/end time of every jitter sample (N_SUBSTEPS + 1)
 
         if self.calibrate_jitter:
-            # Number of PSF camera frames needed to cover the observation. The camera runs continuously and is not
-            # synchronized with the lantern, so its frames straddle lantern frame and exposure boundaries
-            ratio = self.T_OBS / self.DT_PSF
-            self.N_FRAMES_PSF = int(round(ratio)) if np.isclose(ratio, round(ratio), rtol=0, atol=1e-6) else int(np.ceil(ratio))
-
-            # Camera frame edges. The last frame is cut short at the end of the observation if DT_PSF does not divide T_OBS
-            self.EDGES_PSF = np.minimum(np.arange(self.N_FRAMES_PSF + 1) * self.DT_PSF, self.T_OBS) # [s] (N_FRAMES_PSF + 1)
-            self.TIMES_FRAMES_PSF = self.EDGES_PSF[:-1] # [s], start time of every PSF camera frame (N_FRAMES_PSF)
-
-            # Centroid error of one full camera frame: sigma_PSF / sqrt(S * N_ph), with sigma_PSF = 0.42 lambda / D, the
-            # width of the Gaussian that best fits the core of the Airy pattern
-            if SIGMA_CENTROID_PSF is not None:
-                self.SIGMA_CENTROID_PSF = SIGMA_CENTROID_PSF
-            elif self.PHOTON_RATE_PSF is not None:
-                self.SIGMA_PSF = 0.42 * self.WAV_PSF * 1e-9 / self.lantern.DIAMETER / self.lantern.MAS_TO_RAD # [mas]
-                N_PHOTONS_PSF = self.PHOTON_RATE_PSF * self.DT_PSF # photons per camera frame
-                self.SIGMA_CENTROID_PSF = self.SIGMA_PSF / np.sqrt(self.STREHL_PSF * N_PHOTONS_PSF) # [mas]
-            else:
-                self.SIGMA_CENTROID_PSF = 0.0 # perfect centroiding
-
             # The jitter track is piecewise constant over each substep, so it should be well sampled within a camera frame
-            if self.DT_SUBSTEP > self.DT_PSF / 5:
-                warnings.warn(f'DT_SUBSTEP ({self.DT_SUBSTEP:.2e} s) is more than 1/5 of DT_PSF ({self.DT_PSF:.2e} s); '
+            if self.DT_SUBSTEP > self.psf.DT_PSF / 5:
+                warnings.warn(f'DT_SUBSTEP ({self.DT_SUBSTEP:.2e} s) is more than 1/5 of DT_PSF ({self.psf.DT_PSF:.2e} s); '
                               'increase N_JITTER_SUBSTEPS to resolve the motion within a PSF camera frame.')
 
-            print(f'Calibrating jitter with a simulated PSF camera: {self.N_FRAMES_PSF} frames of {self.DT_PSF*1e3:.2f} ms, '
-                  f'centroid error {self.SIGMA_CENTROID_PSF:.3f} mas per frame, '
+            print(f'Calibrating jitter with a simulated {self.psf.summary()}; '
                   f'{self.N_JITTER_SUBSTEPS} jitter samples per lantern frame ({self.DT_SUBSTEP*1e3:.3f} ms).')
 
         self.N_PIXELS = N_PIXELS
@@ -737,118 +697,6 @@ class PhotonicLanternNoise:
         w = np.full(self.N_SUBSTEPS_PER_EXP, 1 / self.N_SUBSTEPS_PER_EXP)
         return [(i * self.N_SUBSTEPS_PER_EXP, (i + 1) * self.N_SUBSTEPS_PER_EXP, w) for i in range(self.N_EXP)]
 
-    @staticmethod
-    def _rebin(values : np.ndarray, sample_edges : np.ndarray, window_edges : np.ndarray) -> np.ndarray:
-        '''
-        Time-weighted average of a piecewise-constant signal over new time windows. Sample k holds the value values[k]
-        from sample_edges[k] to sample_edges[k+1]; a sample that straddles a window edge contributes to each window
-        in proportion to its overlap (the "fractional multipliers" used to match PSF camera frames to lantern frames).
-
-        It works by integrating the signal over time, reading the integral off at every window edge (linear
-        interpolation is exact here because the integral of a piecewise-constant signal is piecewise linear), and
-        dividing the difference across each window by the window's length.
-
-        Parameters
-        ----------
-        values : np.ndarray
-            Value of each sample (N_SAMPLES x N_DIM)
-        sample_edges : np.ndarray
-            Start/end time of every sample [s] (N_SAMPLES + 1)
-        window_edges : np.ndarray
-            Start/end time of every window [s] (N_WINDOWS + 1), within the span of sample_edges
-
-        Returns
-        -------
-        rebinned : np.ndarray
-            Time-averaged value over each window (N_WINDOWS x N_DIM)
-        '''
-        # Integral of the signal from the first sample edge up to every sample edge (N_SAMPLES + 1 x N_DIM)
-        integral = np.concatenate([np.zeros((1, values.shape[1])), np.cumsum(values * np.diff(sample_edges)[:, np.newaxis], axis=0)])
-
-        # Integral up to every window edge (N_WINDOWS + 1 x N_DIM)
-        integral_windows = np.stack([np.interp(window_edges, sample_edges, integral[:, a]) for a in range(values.shape[1])], axis=1)
-
-        # Average over each window
-        return np.diff(integral_windows, axis=0) / np.diff(window_edges)[:, np.newaxis]
-
-    @staticmethod
-    def _overlap_windows(sample_edges : np.ndarray, window_edges : np.ndarray) -> list:
-        '''
-        For each window, finds the samples that overlap it and weights each by the length of the overlap, normalized
-        so the weights in a window sum to 1. Samples straddling a window edge get a fractional weight in both windows.
-
-        Parameters
-        ----------
-        sample_edges : np.ndarray
-            Start/end time of every sample [s] (N_SAMPLES + 1)
-        window_edges : np.ndarray
-            Start/end time of every window [s] (N_WINDOWS + 1)
-
-        Returns
-        -------
-        windows : list of (int, int, np.ndarray)
-            For each window, the first and last + 1 sample index and the normalized weights of those samples
-        '''
-        windows = []
-        for start, end in zip(window_edges[:-1], window_edges[1:]):
-            # Samples that can overlap [start, end)
-            j0 = max(np.searchsorted(sample_edges, start, side='right') - 1, 0)
-            j1 = min(np.searchsorted(sample_edges, end, side='left'), len(sample_edges) - 1)
-
-            # Length of the overlap of each sample with the window
-            overlap = np.minimum(sample_edges[j0+1:j1+1], end) - np.maximum(sample_edges[j0:j1], start)
-
-            # Dropping slivers created by floating-point rounding when edges coincide
-            keep = overlap > 1e-9 * (end - start)
-            idx = np.arange(j0, j1)[keep]
-            weights = overlap[keep]
-
-            windows.append((idx[0], idx[-1] + 1, weights / weights.sum()))
-
-        return windows
-
-    def measure_psf_offsets(self) -> np.ndarray:
-        '''
-        Simulates the simultaneous PSF camera measuring the jitter. The camera sees only the common-path jitter.
-        Run `compute_point_with_noise` or `compute_image_with_noise` with jitter included first, so the jitter track exists.
-
-        Sets
-        ----
-        psf_offsets_true : np.ndarray
-            True centroid of each camera frame, the time-average of the common-path jitter over the frame [mas] (N_FRAMES_PSF x 2)
-        psf_offsets_measured : np.ndarray
-            Measured centroid of each camera frame, including the centroid error [mas] (N_FRAMES_PSF x 2)
-        measured_offsets_frames : np.ndarray
-            Measured centroids summed into each lantern frame with fractional multipliers [mas] (N_FRAMES x 2)
-
-        Returns
-        -------
-        psf_offsets_measured : np.ndarray
-            Measured centroid of each camera frame [mas] (N_FRAMES_PSF x 2)
-        '''
-        if not self.calibrate_jitter:
-            raise ValueError('The PSF camera has not been set up. Please provide DT_PSF when initializing the PhotonicLanternNoise class.')
-        if getattr(self, 'jitter_track', None) is None:
-            raise ValueError('No jitter track yet. Run `compute_point_with_noise` or `compute_image_with_noise` with jitter included first.')
-
-        # Separate RNG stream for the camera's measurement error, so it does not change any other noise term
-        rng = np.random.default_rng([self.seed, 8])
-
-        # Step 1: the centroid of an image integrated over a frame is the time-average of the PSF position over that
-        # frame, so average the common-path track over each camera frame (substeps straddling a frame edge are split)
-        self.psf_offsets_true = self._rebin(self.jitter_track, self.EDGES_SUBSTEPS, self.EDGES_PSF)
-
-        # Step 2: centroid error, drawn independently for every frame. It scales as 1/sqrt(photons), so the (possibly
-        # shorter) last frame gets a proportionally larger error
-        frame_fraction = np.diff(self.EDGES_PSF) / self.DT_PSF
-        sigma = self.SIGMA_CENTROID_PSF / np.sqrt(frame_fraction)
-        self.psf_offsets_measured = self.psf_offsets_true + sigma[:, np.newaxis] * rng.standard_normal(self.psf_offsets_true.shape)
-
-        # Step 3: sum the camera frames into the lantern frames with fractional multipliers, to match the lantern time stamps
-        self.measured_offsets_frames = self._rebin(self.psf_offsets_measured, self.EDGES_PSF, self.EDGES_FRAMES)
-
-        return self.psf_offsets_measured
-
     def jitter_calibration(self, images : Optional[np.ndarray] = None, positions : Optional[np.ndarray] = None, spectra : Optional[np.ndarray] = None) -> np.ndarray:
         '''
         Estimates the jitter contribution to each exposure from the simultaneous PSF camera. The scene is passed
@@ -856,8 +704,10 @@ class PhotonicLanternNoise:
         with the static (jitter-free) outputs. Subtracting the result from the noisy outputs removes the jitter:
             corrected = noisy_outputs - jitter_calibration(...)
 
-        Pass the same scene as in the `compute_*_with_noise` call: either `images`, or `positions` and `spectra`. Using
-        the true scene makes this a best-case (oracle) correction; with real data the scene would come from a fit.
+        Run `compute_point_with_noise` or `compute_image_with_noise` with jitter included first, so the jitter track
+        exists, and pass the same scene: either `images`, or `positions` and `spectra`. Using the true scene makes this
+        a best-case (oracle) correction; with real data the scene would come from a fit. The camera's measurements are
+        stored on the camera: `self.psf.offsets_true`, `self.psf.offsets_measured` and `self.psf.offsets_frames`.
 
         Parameters
         ----------
@@ -874,21 +724,25 @@ class PhotonicLanternNoise:
             Estimated jitter contribution to each exposure in counts (N_EXP x N_SPEC x N_PORTS)
         '''
         if not self.calibrate_jitter:
-            raise ValueError('Jitter calibration has not been set up. Please provide DT_PSF when initializing the PhotonicLanternNoise class.')
+            raise ValueError('Jitter calibration has not been set up. Please pass a PSFCalibration through `psf_calibration` when initializing the PhotonicLanternNoise class.')
+        if getattr(self, 'jitter_track', None) is None:
+            raise ValueError('No jitter track yet. Run `compute_point_with_noise` or `compute_image_with_noise` with jitter included first.')
 
-        # Step 1: simulate the camera's measurements of the jitter
-        self.measure_psf_offsets()
+        # Step 1: the camera measures the common-path jitter, with its own [seed, 8] RNG stream for the centroid
+        # error, so it does not change any other noise term
+        offsets_measured = self.psf.measure(self.jitter_track, self.EDGES_SUBSTEPS, self.EDGES_FRAMES,
+                                            np.random.default_rng([self.seed, 8]))
 
         # Step 2: weights of the camera frames in each exposure, by their overlap in time (fractional for frames
         # straddling an exposure edge). Each measured centroid stands for the PSF position during its camera frame
-        windows = self._overlap_windows(self.EDGES_PSF, self.EDGES_EXP)
+        windows = self.psf.exposure_windows(self.EDGES_EXP)
 
         # Step 3: lantern outputs with the measured jitter
         if images is not None:
-            flux = self._jittered_exposures_images(images, self.psf_offsets_measured, windows)
+            flux = self._jittered_exposures_images(images, offsets_measured, windows)
             static = self.lantern.compute_image(images) / self.norm[:, np.newaxis]
         elif positions is not None and spectra is not None:
-            flux = self._jittered_exposures_points(positions, spectra, self.psf_offsets_measured, windows)
+            flux = self._jittered_exposures_points(positions, spectra, offsets_measured, windows)
             static = self.lantern.compute_point(positions, spectra) / self.norm[:, np.newaxis]
         else:
             raise ValueError('Pass either `images`, or `positions` and `spectra`.')

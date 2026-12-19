@@ -46,6 +46,7 @@ pexpect==4.9.0
 pillow==12.3.0
 platformdirs==4.11.14
 PLred @ git+https://github.com/YooJung-Kim/PLred.git@cf90a5a5088b9b9a0e39152c00aa71d4b0f9b1f4
+-e git+https://github.com/saividyud/Second-Year-Project.git@4904703eb8b65d76f82e3e19b41459eff4d4e674#egg=plsa
 PLsim @ file:///tmp/plsim_wheel/plsim-0.1.0-py3-none-any.whl#sha256=084b52c7b9b8edccdf227719b21ad02a384753e463624de35baa2650a1186141
 prompt_toolkit==3.0.53
 protobuf==7.36.2

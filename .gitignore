@@ -8,10 +8,7 @@ build/
 .DS_Store
 
 # Large inputs, caches and simulation outputs (not version controlled)
-data/
 cache/
-outputs/
-slurm/logs/
 
 # Jupyter
 .ipynb_checkpoints/

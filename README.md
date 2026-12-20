@@ -8,11 +8,13 @@ Determining populations of systems that can be detected and characterized using 
 | `notebooks/` | Testing and analysis notebooks that use the current library |
 | `scripts/` | Python scripts run on Hoffman2 |
 | `configs/` | Configuration files for the scripts |
-| `slurm/` | SLURM job scripts (logs in `slurm/logs/`, not tracked) |
+| `slurm/` | SLURM job scripts (logs in `slurm/logs/`, tracked for now) |
 | `environment/` | Pinned requirements for the laptop and for Hoffman2 |
 | `figures/` | Final plots and animations |
 | `archive/` | Outdated notebooks and scripts (run them from the `pre-restructure` git tag) |
-| `data/`, `cache/`, `outputs/` | Input data, the jitter cache, and simulation results (not tracked) |
+| `data/` | Input data for simulations |
+| `outputs/` | Simulation results |
+| `cache/` | Jitter cache for simulations (not tracked) |
 
 ## Setup
 

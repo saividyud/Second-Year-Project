@@ -7,6 +7,7 @@ Determining populations of systems that can be detected and characterized using 
 | `src/plsa/` | The library: `PhotonicLanternDevice`, `PhotonicLanternFitting`, `PhotonicLanternNoise`, `PSFCalibration`, `functions` |
 | `notebooks/` | Testing and analysis notebooks that use the current library |
 | `scripts/` | Python scripts run on Hoffman2 |
+| `configs/` | Configuration files for the scripts |
 | `slurm/` | SLURM job scripts (logs in `slurm/logs/`, not tracked) |
 | `environment/` | Pinned requirements for the laptop and for Hoffman2 |
 | `figures/` | Final plots and animations |

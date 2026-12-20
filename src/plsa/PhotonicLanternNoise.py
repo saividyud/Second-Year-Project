@@ -106,9 +106,11 @@ class PhotonicLanternNoise:
                  EXCESS_NOISE : float = 1.25,
                  N_READS  : int = 1, READ_NOISE  : float = 1,
                  seed : int = 42,
-                 use_jitter_cache : bool = True, jitter_cache_dir : Optional[str] = '../cache/jitter_cache'):
-        
+                 use_jitter_cache : bool = True, jitter_cache_dir : Optional[str] = '../cache/jitter_cache',
+                 verbose : bool = True):
+
         self.lantern = lantern
+        self.verbose = verbose
 
         self.use_jitter_cache = use_jitter_cache
         self.jitter_cache_dir = Path(jitter_cache_dir) if jitter_cache_dir is not None else None
@@ -123,6 +125,9 @@ class PhotonicLanternNoise:
         # Computing total exposure time per exposure and for the whole observation
         self.T_EXP = self.N_FRAMES_PER_EXP * self.DT * u.s # [s]
         self.T_OBS = self.N_EXP * self.T_EXP.value # [s]
+
+        if self.verbose:
+            print(f'Initialized PhotonicLanternNoise with {self.N_EXP} exposures of {self.T_EXP:.2f} each ({self.T_OBS:.2f} s / {self.T_OBS/3600:.2f} hours total)')
 
         # All times use one continuous clock for the whole observation, with t = 0 at the start of the first exposure,
         # and exposures taken back to back. Edges are built from integer indices (k * dt) rather than with
@@ -149,6 +154,9 @@ class PhotonicLanternNoise:
             self.psf.attach(T_OBS=self.T_OBS, DIAMETER=self.lantern.DIAMETER, WAV_MIDDLE=self.lantern.WAV_MIDDLE,
                             MAS_TO_RAD=self.lantern.MAS_TO_RAD, TAU_JITTER=self.TAU_JITTER)
 
+            if self.verbose:
+                print(f'Attached a PSF camera to the observations')
+
         # Non-common-path tip/tilt jitter (seen by the lantern only; none without a PSF camera)
         self.SIGMA_NCP = self.psf.SIGMA_NCP if self.calibrate_jitter else 0.0
         self.TAU_NCP = self.psf.TAU_NCP if self.calibrate_jitter else self.TAU_JITTER
@@ -164,6 +172,9 @@ class PhotonicLanternNoise:
         self.N_SUBSTEPS = self.N_EXP * self.N_SUBSTEPS_PER_EXP # total number of jitter samples
         self.EDGES_SUBSTEPS = np.arange(self.N_SUBSTEPS + 1) * self.DT_SUBSTEP # [s], start/end time of every jitter sample (N_SUBSTEPS + 1)
 
+        if self.verbose:
+            print(f'Jitter will be sampled {self.N_JITTER_SUBSTEPS} times per lantern frame ({self.DT_SUBSTEP*1e3:.3f} ms per substep)')
+
         if self.calibrate_jitter:
             # The jitter track is piecewise constant over each substep, so it should be well sampled within a camera frame
             if self.DT_SUBSTEP > self.psf.DT_PSF / 5:
@@ -171,7 +182,7 @@ class PhotonicLanternNoise:
                               'increase N_JITTER_SUBSTEPS to resolve the motion within a PSF camera frame.')
 
             print(f'Calibrating jitter with a simulated {self.psf.summary()}; '
-                  f'{self.N_JITTER_SUBSTEPS} jitter samples per lantern frame ({self.DT_SUBSTEP*1e3:.3f} ms).')
+                  f'{self.N_JITTER_SUBSTEPS} jitter samples per lantern frame ({self.DT_SUBSTEP*1e3:.3f} ms)')
 
         self.N_PIXELS = N_PIXELS
         self.DARK_CURRENT = DARK_CURRENT
@@ -225,6 +236,8 @@ class PhotonicLanternNoise:
 
         # Stage 1: expected flux per exposure with jitter noise (N_EXP x N_SPEC x N_PORTS)
         if 'jitter' in self.noise_terms:
+            if self.verbose:
+                print(f'Computing jittered exposures for {positions.shape[0]} point sources with {spectra.shape[0]} spectra...')
             flux = self._cached_jitter(
                 'point', {'positions': positions, 'spectra': spectra},
                 lambda: self._add_jitter_noise(positions, spectra, rngs['jitter'])
@@ -241,21 +254,29 @@ class PhotonicLanternNoise:
 
         # Stage 2: adding photon noise
         if 'photon' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding photon noise to {self.N_EXP} exposures...')
             counts = self._add_photon_noise(self.expected_counts, rngs['photon'])
 
         # Stage 3: adding dark current noise
         if 'dark_current' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding dark current noise to {self.N_EXP} exposures and calibrating with {self.N_DARK_FRAMES} dark frames...')
             counts = self._add_dark_current_noise(counts, rngs['dark_sci'], science=True)
             dark_frames = self._add_dark_current_noise(counts, rngs['dark_cal'], science=False)
 
         # Stage 4: adding avalanche gain noise
         if 'avalanche_gain' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding avalanche gain noise to {self.N_EXP} exposures...')
             counts = self._add_avalanche_gain_noise(counts, rngs['gain_sci'])
             if dark_frames is not None:
                 dark_frames = self._add_avalanche_gain_noise(dark_frames, rngs['gain_cal'])
 
         # Stage 5: adding read noise
         if 'read_noise' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding read noise to {self.N_EXP} exposures...')
             counts = self._add_read_noise(counts, rngs['read_sci'])
             if dark_frames is not None:
                 dark_frames = self._add_read_noise(dark_frames, rngs['read_cal'])
@@ -300,6 +321,8 @@ class PhotonicLanternNoise:
 
         # Stage 1: expected flux per exposure with jitter noise (N_EXP x N_SPEC x N_PORTS)
         if 'jitter' in self.noise_terms:
+            if self.verbose:
+                print(f'Computing jittered exposures for {images.shape[0]} wavelength channels with {images.shape[1]} x {images.shape[2]} pixel images...')
             flux = self._cached_jitter(
                 'image', {'images': images},
                 lambda: self._add_jitter_noise_for_images(images, rngs['jitter'])
@@ -316,21 +339,29 @@ class PhotonicLanternNoise:
 
         # Stage 2: adding photon noise
         if 'photon' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding photon noise to {self.N_EXP} exposures...')
             counts = self._add_photon_noise(self.expected_counts, rngs['photon'])
 
         # Stage 3: adding dark current noise
         if 'dark_current' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding dark current noise to {self.N_EXP} exposures and calibrating with {self.N_DARK_FRAMES} dark frames...')
             counts = self._add_dark_current_noise(counts, rngs['dark_sci'], science=True)
             dark_frames = self._add_dark_current_noise(counts, rngs['dark_cal'], science=False)
 
         # Stage 4: adding avalanche gain noise
         if 'avalanche_gain' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding avalanche gain noise to {self.N_EXP} exposures...')
             counts = self._add_avalanche_gain_noise(counts, rngs['gain_sci'])
             if dark_frames is not None:
                 dark_frames = self._add_avalanche_gain_noise(dark_frames, rngs['gain_cal'])
 
         # Stage 5: adding read noise
         if 'read_noise' in self.noise_terms:
+            if self.verbose:
+                print(f'Adding read noise to {self.N_EXP} exposures...')
             counts = self._add_read_noise(counts, rngs['read_sci'])
             if dark_frames is not None:
                 dark_frames = self._add_read_noise(dark_frames, rngs['read_cal'])
@@ -731,6 +762,9 @@ class PhotonicLanternNoise:
 
         # Step 1: the camera measures the common-path jitter, with its own [seed, 8] RNG stream for the centroid
         # error, so it does not change any other noise term
+        if self.verbose:
+            print(f'Measuring jitter with a simulated PSF camera; {self.EDGES_SUBSTEPS.size - 1} substeps, '
+                  f'{self.EDGES_FRAMES.size - 1} frames, {self.EDGES_EXP.size - 1} exposures.')
         offsets_measured = self.psf.measure(self.jitter_track, self.EDGES_SUBSTEPS, self.EDGES_FRAMES,
                                             np.random.default_rng([self.seed, 8]))
 
@@ -748,9 +782,12 @@ class PhotonicLanternNoise:
         else:
             raise ValueError('Pass either `images`, or `positions` and `spectra`.')
 
-        # Step 4: convert to counts, and take the difference from the static outputs as the jitter contribution
+        # Step 4: convert to counts. The camera's noise (photon and read noise) is already in the measured offsets
+        # through its centroid error, so it reaches the estimate through the jitter kernels, not as noise on the counts
         self.calibration_counts = flux * self.flux_to_counts[np.newaxis, :, np.newaxis] # (N_EXP x N_SPEC x N_PORTS)
         static_counts = static * self.flux_to_counts[:, np.newaxis] # (N_SPEC x N_PORTS)
+
+        # Step 5: subtracting the static counts from the calibration counts gives the jitter contribution to each exposure
         self.jitter_noise_estimate = self.calibration_counts - static_counts[np.newaxis]
 
         return self.jitter_noise_estimate
@@ -777,6 +814,8 @@ class PhotonicLanternNoise:
             raise ValueError('Jitter noise has not been included in the noise model. Please call `include_jitter` method first.')
 
         # Generating the jitter at every substep (N_SUBSTEPS, 2)
+        if self.verbose:
+            print(f'Generating jitter tracks for {self.N_SUBSTEPS} substeps...')
         self._generate_jitter_tracks(rng)
 
         # Each exposure averages over all of its substeps with equal weights
@@ -845,6 +884,9 @@ class PhotonicLanternNoise:
 
         jittered_exposures = np.zeros((len(windows), L.N_SPEC, L.N_PORTS))
 
+        if self.verbose:
+            print(f'Calculating jittered exposures for {len(windows)} exposures...')
+
         for i, (i0, i1, w) in enumerate(tqdm(windows)):
             # Offsets in this exposure, in radians
             d = samples[i0:i1] * L.MAS_TO_RAD
@@ -906,6 +948,9 @@ class PhotonicLanternNoise:
         images_ft = np.fft.fft2(images)
 
         jittered_exposures = np.zeros((len(windows), L.N_SPEC, L.N_PORTS))
+
+        if self.verbose:
+            print(f'Computing jittered exposures for {len(windows)} exposures...')
 
         for i, (i0, i1, w) in enumerate(tqdm(windows)):
             # Offsets in this exposure [mas]

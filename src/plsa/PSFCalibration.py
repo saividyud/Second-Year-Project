@@ -51,10 +51,14 @@ class PSFCalibration:
         Correlation time of the non-common-path jitter [s] (default is None, which uses the noise model's TAU_JITTER)
 
     N_PIXELS_PSF : int, optional
-        Number of pixels across the PSF camera (stored for reference: the camera is simulated at the level of
-        centroids, not images) (default is None)
+        Number of pixels across the PSF camera. With FOV_PSF it sets the pixel scale used for the read-noise part of
+        the centroid error (the camera is simulated at the level of centroids, not images) (default is None)
     FOV_PSF : float, optional
-        Field of view of the PSF camera [mas] (stored for reference) (default is None)
+        Field of view of the PSF camera [mas] (default is None)
+
+    READ_NOISE_PSF : float, optional
+        Read noise of the camera [e- rms/pixel/read]. It enters through the centroid error (see `centroid_error`),
+        and needs N_PIXELS_PSF and FOV_PSF for the pixel scale (default is 0.1)
     '''
 
     def __init__(self, DT_PSF : float,
@@ -63,7 +67,8 @@ class PSFCalibration:
                  WAV_PSF : Optional[float] = None, STREHL_PSF : float = 1.0,
                  SIGMA_CENTROID_PSF : Optional[float] = None,
                  SIGMA_NCP : float = 0.0, TAU_NCP : Optional[float] = None,
-                 N_PIXELS_PSF : Optional[int] = None, FOV_PSF : Optional[float] = None):
+                 N_PIXELS_PSF : Optional[int] = None, FOV_PSF : Optional[float] = None,
+                 READ_NOISE_PSF : Optional[float] = 0.1):
         
         # Camera timing
         self.DT_PSF = DT_PSF
@@ -97,9 +102,13 @@ class PSFCalibration:
         self.TAU_NCP_INPUT = TAU_NCP
         self.TAU_NCP = TAU_NCP
 
-        # Detector geometry (stored for reference)
+        # Detector geometry, which sets the pixel scale for the read-noise part of the centroid error
         self.N_PIXELS_PSF = N_PIXELS_PSF
         self.FOV_PSF = FOV_PSF
+        self.RESOLUTION_PSF = None if N_PIXELS_PSF is None or FOV_PSF is None else FOV_PSF / (N_PIXELS_PSF - 1) # [mas/pixel]
+
+        # Detector read noise, which enters through the centroid error
+        self.READ_NOISE_PSF = READ_NOISE_PSF
 
         # Whether `attach` has set up the time grid for an observation
         self.attached = False
@@ -152,13 +161,15 @@ class PSFCalibration:
         if self.spectra is not None:
             self.PHOTON_RATE_PSF = self.photon_rate(DIAMETER) # [photons/s]
 
-        # Centroid error of one full camera frame: sigma_PSF / sqrt(S * N_ph). Only the photons in the diffraction-
-        # limited core (a fraction S) carry useful position information
+        # Centroid error of one full camera frame
+        self.SIGMA_CENTROID_PHOTON_PSF = 0.0 # [mas], photon-noise part
+        self.SIGMA_CENTROID_READ_PSF = 0.0 # [mas], read-noise part
         if self.SIGMA_CENTROID_PSF_INPUT is not None:
             self.SIGMA_CENTROID_PSF = self.SIGMA_CENTROID_PSF_INPUT
         elif self.PHOTON_RATE_PSF is not None:
             self.N_PHOTONS_PSF = self.PHOTON_RATE_PSF * self.DT_PSF # photons per camera frame
-            self.SIGMA_CENTROID_PSF = self.SIGMA_PSF / np.sqrt(self.STREHL_PSF * self.N_PHOTONS_PSF) # [mas]
+            self.SIGMA_CENTROID_PHOTON_PSF, self.SIGMA_CENTROID_READ_PSF = self.centroid_error(self.N_PHOTONS_PSF)
+            self.SIGMA_CENTROID_PSF = np.hypot(self.SIGMA_CENTROID_PHOTON_PSF, self.SIGMA_CENTROID_READ_PSF) # [mas]
         else:
             self.SIGMA_CENTROID_PSF = 0.0 # perfect centroiding
 
@@ -195,6 +206,41 @@ class PSFCalibration:
 
         # Weighting by the spectra and summing over the sources and the wavelengths
         return float(np.sum(self.spectra * flux_to_rate[np.newaxis, :]))
+
+    def centroid_error(self, N_PHOTONS : float) -> tuple:
+        '''
+        Centroid error of one camera frame, per axis, split into its photon-noise and read-noise parts. For a
+        Gaussian PSF of width sigma_PSF on pixels of size p, read noise acts like a uniform background of variance
+        R^2 per pixel, and the Cramer-Rao bound (e.g. Mendez et al. 2013, PASP 125, 580) gives
+
+            sigma_eps^2 = sigma_PSF^2 / N  +  8 pi sigma_PSF^4 R^2 / (p^2 N^2),
+
+        with N = S * N_PHOTONS the photons in the diffraction-limited core (only those carry useful position
+        information). The read-noise term falls as 1/N^2, so it only matters for faint stars or noisy detectors.
+        It is zero if the pixel scale (N_PIXELS_PSF and FOV_PSF) or READ_NOISE_PSF is not given.
+
+        Parameters
+        ----------
+        N_PHOTONS : float
+            Photons detected in one camera frame
+
+        Returns
+        -------
+        sigma_photon : float
+            Photon-noise part of the centroid error [mas]
+        sigma_read : float
+            Read-noise part of the centroid error [mas]
+        '''
+        N = self.STREHL_PSF * N_PHOTONS # photons in the PSF core
+
+        sigma_photon = self.SIGMA_PSF / np.sqrt(N) # [mas]
+
+        if self.READ_NOISE_PSF is None or self.RESOLUTION_PSF is None:
+            sigma_read = 0.0
+        else:
+            sigma_read = np.sqrt(8 * np.pi) * self.SIGMA_PSF**2 * self.READ_NOISE_PSF / (self.RESOLUTION_PSF * N) # [mas]
+
+        return sigma_photon, sigma_read
 
     def measure(self, jitter_track : np.ndarray, edges_substeps : np.ndarray, edges_frames : np.ndarray,
                 rng : np.random.Generator) -> np.ndarray:
@@ -272,8 +318,11 @@ class PSFCalibration:
             return f'PSF camera with {self.DT_PSF*1e3:.2f} ms frames (not attached to an observation)'
 
         rate = '' if self.PHOTON_RATE_PSF is None else f'{self.PHOTON_RATE_PSF:.2e} photons/s, '
+        # Photon/read breakdown, only when the centroid error was computed rather than passed in
+        parts = (f' (photon {self.SIGMA_CENTROID_PHOTON_PSF:.3f}, read {self.SIGMA_CENTROID_READ_PSF:.3f})'
+                 if self.SIGMA_CENTROID_PHOTON_PSF > 0 else '')
         return (f'PSF camera: {self.N_FRAMES_PSF} frames of {self.DT_PSF*1e3:.2f} ms at {self.WAV_PSF_USED:.1f} nm, {rate}'
-                f'centroid error {self.SIGMA_CENTROID_PSF:.3f} mas per frame, '
+                f'centroid error {self.SIGMA_CENTROID_PSF:.3f} mas per frame{parts}, '
                 f'non-common-path jitter {self.SIGMA_NCP:.2f} mas')
 
     @staticmethod

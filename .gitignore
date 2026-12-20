@@ -8,6 +8,7 @@ build/
 .DS_Store
 
 # Large inputs, caches and simulation outputs (not version controlled)
+data/MIST_METISSE_tracks_for_student/
 cache/
 
 # Jupyter

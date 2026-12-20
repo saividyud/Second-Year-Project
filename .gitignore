@@ -9,6 +9,7 @@ build/
 
 # Large inputs, caches and simulation outputs (not version controlled)
 data/MIST_METISSE_tracks_for_student/
+data/POSPE_hexa_METISSE_ea96498/
 cache/
 
 # Jupyter

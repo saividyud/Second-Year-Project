@@ -1,3 +1,0 @@
-name,m1,m2,m3,r1_rsun,r2_rsun,spin1_period_day,spin2_period_day,beta_deg,beta2_deg,gamma_deg,gamma2_deg,a1_au,a2_au,e1,e2,g1_deg,g2_deg,i_deg,t_i_yr,age_myr,idum,quadrupole_on,octupole_on,hexadecapole_on,gr_on,tf_on,ml1_on,mb1_on,ml2_on,mb2_on,ml3_on,sse1_on,sse2_on,sse3_on,kicks_on,tmsmyr_on,eps
-dynamics_compare_quad,1.0,0.6,1.2,1.0e-5,1.0e-5,100.0,100.0,0.0,0.0,0.0,0.0,12.0,280.0,0.15,0.45,45.0,30.0,82.0,0.0,200.0,-29772,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,1e-15
-coupled_sse_2msun_wd_like,1.0,2.0,1.0,1.0,1.7,30.0,30.0,0.0,0.0,0.0,0.0,30.0,1200.0,0.1,0.1,0.0,0.0,65.0,1400000000.0,1510.0,-22003,true,false,false,false,false,false,false,true,false,false,false,true,false,false,false,1e-12
